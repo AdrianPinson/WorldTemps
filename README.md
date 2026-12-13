@@ -141,7 +141,7 @@ value. Sampling is a visual envelope, not new observations or a replacement for 
 
 Use **Export CSV** above the table:
 
-- **Filtered readings** exports every displayed raw row in the table's current sort
+- **Filtered readings** exports all matching raw rows across pages in the table's current sort
   order using the input CSV schema, so the file can be imported back into WorldTemps.
 - **Chart data** exports all selected series at the current resolution, including
   points beyond the plot limit. Columns are Country, State, City, Resolution,
