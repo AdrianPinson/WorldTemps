@@ -141,7 +141,7 @@ value. Sampling is a visual envelope, not new observations or a replacement for 
 
 Use **Export CSV** above the table:
 
-- **Filtered readings** exports every displayed raw row in the table's current sort
+- **Filtered readings** exports all matching raw rows across pages in the table's current sort
   order using the input CSV schema, so the file can be imported back into WorldTemps.
 - **Chart data** exports all selected series at the current resolution, including
   points beyond the plot limit. Columns are Country, State, City, Resolution,
@@ -221,10 +221,10 @@ memory-resident. See the [performance report](docs/performance.md) for a reprodu
 ## Validation
 
 ```sh
-# 74 unit and console regression tests; no graphical session required
+# 87 unit and console regression tests; no graphical session required
 mvn clean verify
 
-# Plus 14 integration tests against real JavaFX controls; requires a display
+# Plus 19 integration tests against real JavaFX controls; requires a display
 mvn -Pui-tests clean verify
 
 # Linux CI / headless desktop environment
@@ -313,3 +313,30 @@ duplicate keys and trailing content before replacing the dashboard. Writes use t
 files and replace the destination only after a complete successful save. Failed opens
 preserve the previous dataset. Snapshot files are user-editable data, not authenticated
 proof of their original source.
+
+## Engineering case study — one city across the dashboard
+
+Two readings for Longview, TX (50°F) and LONGVIEW, TX (60°F) previously passed the
+same city filter but produced two summary cities and two series. Location equality,
+hashing and chart grouping now follow the case-insensitive country, state and city
+index. Both readings remain, with a 55°F mean and one series. Longview, WA stays
+separate. Raw CSV exports preserve the spelling in each source row.
+
+Choose **Workspaces → Data quality** to review spelling variants, additional readings
+on the same city-day and calendar gaps between each city's first and last observations.
+The report includes up to ten example groups. No missing values are invented and
+repeated measurements still contribute to averages.
+
+The table shows 1,000 rows per page. Sorting and CSV export cover the full selection.
+Filtering datasets over 5,000 rows and aggregating large chart selections use a background
+worker. Controls pause during analysis. Explicit table sorts and chart layout still run
+on the JavaFX thread. Downsampling only affects plotted points.
+
+Run the optional large-input test on a graphical desktop with
+`mvn -Pui-tests -Dworldtemps.benchmark=true verify` (Linux CI-style runners can use
+`xvfb-run -a`). It imports 500 cities × 1,000 dates, resets the filters and verifies
+the 500,000-row count plus a 1,000-row page. A single Linux OpenJDK 21 run with
+headless Monocle and a 1,200 MiB heap took 1,420 ms to import and 222 ms from reset
+through CSS and layout. This excludes physical display time. No speedup is inferred
+without a matched baseline. The separate 5,001-row integration test checks last-page
+navigation, alias grouping and a complete export from the last page.

@@ -8,7 +8,7 @@ import java.util.*;
 public final class DashboardQuery {
     private static final Comparator<Reading> ORDER = Comparator.comparing(Reading::date)
             .thenComparing(Reading::city).thenComparing(Reading::country).thenComparing(Reading::state);
-    private static final Comparator<Location> LOCATION_ORDER = Comparator.comparing(Location::country, String.CASE_INSENSITIVE_ORDER)
+    static final Comparator<Location> LOCATION_ORDER = Comparator.comparing(Location::country, String.CASE_INSENSITIVE_ORDER)
             .thenComparing(Location::state, String.CASE_INSENSITIVE_ORDER).thenComparing(Location::city, String.CASE_INSENSITIVE_ORDER);
     private final List<Reading> readings;
     private final Map<Location, List<Reading>> byLocation;
@@ -28,11 +28,16 @@ public final class DashboardQuery {
         byLocation = Collections.unmodifiableMap(index);
     }
 
+    public int size() { return readings.size(); }
+    public DataQuality quality() { return DataQuality.inspect(readings); }
+
     public List<String> regions() { return regions; }
 
     public List<String> countries(String region) {
         return options.stream().filter(option -> matches(option.region(), region))
-                .map(option -> option.location().country()).distinct().sorted().toList();
+                .map(option -> option.location().country())
+                .collect(java.util.stream.Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)))
+                .stream().toList();
     }
 
     public List<Location> locations(String region, String country) {
@@ -131,6 +136,25 @@ public final class DashboardQuery {
             country = Objects.requireNonNull(country).trim();
             state = Objects.requireNonNullElse(state, "").trim();
             city = Objects.requireNonNull(city).trim();
+        }
+
+        // Keep display spelling, but match the index even for Unicode case aliases.
+        @Override public boolean equals(Object other) {
+            return other instanceof Location value && LOCATION_ORDER.compare(this, value) == 0;
+        }
+
+        @Override public int hashCode() {
+            return (fold(country) * 31 + fold(state)) * 31 + fold(city);
+        }
+
+        private static int fold(String value) {
+            int hash = 0;
+            for (int i = 0; i < value.length();) {
+                int cp = value.codePointAt(i);
+                hash = 31 * hash + Character.toLowerCase(Character.toUpperCase(cp));
+                i += Character.charCount(cp);
+            }
+            return hash;
         }
 
         public static Location of(Reading reading) {

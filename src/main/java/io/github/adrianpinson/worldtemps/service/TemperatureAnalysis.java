@@ -20,7 +20,7 @@ public final class TemperatureAnalysis {
     public static List<Series> analyze(List<Reading> readings, Resolution resolution) {
         Objects.requireNonNull(resolution);
         Map<Location, List<Reading>> locations = readings.stream().collect(Collectors.groupingBy(Location::of,
-                () -> new TreeMap<>(Comparator.comparing(Location::toString)), Collectors.toList()));
+                () -> new TreeMap<>(Comparator.comparing(Location::city, String.CASE_INSENSITIVE_ORDER).thenComparing(DashboardQuery.LOCATION_ORDER)), Collectors.toList()));
         List<Series> series = new ArrayList<>();
         locations.forEach((location, values) -> {
             List<Point> points;

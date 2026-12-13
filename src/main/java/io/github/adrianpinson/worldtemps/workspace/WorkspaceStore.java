@@ -45,7 +45,7 @@ public final class WorkspaceStore {
                 throw new IllegalArgumentException("Invalid chart date range.");
         }
         public void validate(DashboardQuery query) {
-            if(!region.isEmpty()&&!query.regions().contains(region) || !country.isEmpty()&&!query.countries(empty(region)).contains(country)
+            if(!region.isEmpty()&&!query.regions().contains(region) || !country.isEmpty()&&query.countries(empty(region)).stream().noneMatch(country::equalsIgnoreCase)
                     || !query.locations(empty(region),empty(country)).containsAll(cities))
                 throw new IllegalArgumentException("Saved locations do not match the workspace dataset.");
         }
