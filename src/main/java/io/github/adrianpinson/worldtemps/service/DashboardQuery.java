@@ -28,6 +28,9 @@ public final class DashboardQuery {
         byLocation = Collections.unmodifiableMap(index);
     }
 
+    public int size() { return readings.size(); }
+    public DataQuality quality() { return DataQuality.inspect(readings); }
+
     public List<String> regions() { return regions; }
 
     public List<String> countries(String region) {

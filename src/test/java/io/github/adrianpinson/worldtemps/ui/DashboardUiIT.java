@@ -145,6 +145,66 @@ class DashboardUiIT {
         });
     }
 
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfSystemProperty(named="worldtemps.benchmark", matches="true")
+    void measureBroadFilterThroughLayout() throws Exception {
+        Path input = temporary.resolve("benchmark.csv");
+        try (var writer = Files.newBufferedWriter(input)) {
+            writer.write("Region,Country,State,City,Month,Day,Year,AvgTemperature\n");
+            for (int day=0; day<1000; day++) {
+                var date = LocalDate.of(2020,1,1).plusDays(day);
+                for (int city=0; city<500; city++) {
+                    writer.write("America,US,TX,City" + city + "," + date.getMonthValue() + ","
+                            + date.getDayOfMonth() + "," + date.getYear() + "," + (city % 100) + "\n");
+                }
+            }
+        }
+        long start = System.nanoTime();
+        fx(() -> view.importFile(input)).get(60, TimeUnit.SECONDS);
+        long loaded = System.nanoTime();
+        var complete = new CompletableFuture<Void>();
+        fx(() -> {
+            button("reset-filters").disabledProperty().addListener((obs,old,disabled) -> {
+                if (!disabled) Platform.runLater(() -> {
+                    view.applyCss();
+                    view.layout();
+                    complete.complete(null);
+                });
+            });
+            button("reset-filters").fire();
+            return null;
+        });
+        complete.get(30,TimeUnit.SECONDS);
+        long end = System.nanoTime();
+        fx(() -> {
+            assertEquals("500,000", label("count-value").getText());
+            assertEquals(1000, table().getItems().size());
+            return null;
+        });
+        System.out.printf(java.util.Locale.ROOT,"import_ms=%.1f reset_through_layout_ms=%.1f%n",
+                (loaded-start)/1e6,(end-loaded)/1e6);
+    }
+
+    @Test void largeImportPagesRowsAndExportsTheWholeSelection() throws Exception {
+        Path input = temporary.resolve("large.csv");
+        Files.writeString(input, "Region,Country,State,City,Month,Day,Year,AvgTemperature\n"
+                + "America,US,TX,Longview,1,1,2025,50\n".repeat(5000)
+                + "America,US,TX,LONGVIEW,1,2,2025,60\n");
+        fx(() -> view.importFile(input)).get(20, TimeUnit.SECONDS);
+        fx(() -> {
+            assertEquals(1000, table().getItems().size());
+            for (int page = 0; page < 5; page++) button("next-rows").fire();
+            assertEquals(1, table().getItems().size());
+            assertEquals(60, table().getItems().get(0).averageTemperatureF());
+            assertTrue(button("next-rows").isDisabled());
+            assertEquals(1, chart().getData().size());
+            return null;
+        });
+        Path output = temporary.resolve("export.csv");
+        fx(() -> view.exportReadings(output)).get(15, TimeUnit.SECONDS);
+        assertEquals(5002, Files.readAllLines(output).size());
+    }
+
     @Test void importsReportRejectionsAndFailuresKeepTheExistingDataset() throws Exception {
         Path file = temporary.resolve("data.csv");
         Files.writeString(file, "bad,header\n");

@@ -122,6 +122,15 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
     private boolean updating;
     private boolean busy;
     private boolean closed;
+    private final MenuItem quality = new MenuItem("Data quality…");
+    private final Button previousRows = new Button("Previous");
+    private final Button nextRows = new Button("Next");
+    private static final int PAGE_SIZE = 1000;
+    private int page;
+    private List<Reading> ordered = List.of();
+    private Task<?> pendingAnalysis;
+    private CompletableFuture<Void> rendered = CompletableFuture.completedFuture(null);
+
 
     public DashboardView() {
         this(new OpenMeteoClient());
@@ -197,7 +206,23 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
         details.setMaxWidth(Double.MAX_VALUE);
         workspaces.setId("workspaces"); workspaces.setMaxWidth(Double.MAX_VALUE);
         workspaces.getStyleClass().add("secondary-button");
-        workspaces.getItems().addAll(saveWorkspace, openWorkspace); saveWorkspace.setDisable(true);
+        workspaces.getItems().addAll(saveWorkspace, openWorkspace, quality);
+        quality.setId("data-quality");
+        quality.setOnAction(event -> {
+            DashboardQuery snapshot = query;
+            if (snapshot == null || busy) return;
+            setBusy(true);
+            Task<String> audit = new Task<>() {
+                @Override protected String call() { return snapshot.quality().describe(); }
+            };
+            audit.setOnSucceeded(e -> {
+                setBusy(false);
+                if (!closed) showDetails("Data quality", audit.getValue());
+            });
+            audit.setOnFailed(e -> { setBusy(false); error("Could not analyze the dataset."); });
+            imports.submit(audit);
+        });
+        saveWorkspace.setDisable(true);
         VBox sourcePanel = new VBox(8, label("DATA SOURCE", "eyebrow-light"), source, sourceHint, details, workspaces);
         sourcePanel.getStyleClass().add("source-panel");
         sidebar.getChildren().addAll(brandBlock, active, filterScroll, sourcePanel);
@@ -338,7 +363,15 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
         exportCsv.getStyleClass().add("export-button");
         exportCsv.getItems().addAll(exportReadings, exportChart);
         exportCsv.setDisable(true);
-        HBox tableHeader = new HBox(12, label("Explore the readings", "section-title"), tableSpacer, tableCount, exportCsv);
+        HBox tableHeader = new HBox(12, label("Explore the readings", "section-title"), tableSpacer, tableCount, previousRows, nextRows, exportCsv);
+        previousRows.setId("previous-rows");
+        nextRows.setId("next-rows");
+        previousRows.setOnAction(e -> displayPage(page - 1));
+        nextRows.setOnAction(e -> displayPage(page + 1));
+        for (Button button : List.of(previousRows, nextRows)) {
+            button.managedProperty().bind(button.visibleProperty());
+            button.setVisible(false);
+        }
         tableHeader.setAlignment(Pos.CENTER_LEFT);
         VBox tableCard = new VBox(12, tableHeader, table, label("Click a column heading to sort. All temperatures are in Fahrenheit.", "caption"));
         tableCard.getStyleClass().add("surface");
@@ -379,6 +412,18 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
             }
         });
         table.getColumns().add(temperature);
+        table.setSortPolicy(view -> {
+            if (currentResult != null) {
+                var sort = view.getComparator();
+                // Query ranges are already sorted by date. Avoid allocating a cell per comparison.
+                boolean chronological = view.getSortOrder().size() == 1 && view.getSortOrder().get(0) == date
+                        && date.getSortType() == TableColumn.SortType.ASCENDING;
+                ordered = sort == null || chronological ? currentResult.readings()
+                        : currentResult.readings().stream().sorted(sort).toList();
+                displayPage(0);
+            }
+            return true;
+        });
         table.getSortOrder().add(date);
     }
 
@@ -415,12 +460,12 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
                 if (chartFrom.getValue() != null && chartTo.getValue() != null && chartFrom.getValue().isAfter(chartTo.getValue()))
                     throw new IllegalArgumentException("Chart start must be on or before chart end.");
                 zoomFrom=chartFrom.getValue(); zoomTo=chartTo.getValue();
-                if (currentResult != null) renderChart(currentResult.readings(), selectedCities);
+                if (currentResult != null) plot(currentSeries, selectedCities);
             } catch (RuntimeException invalid) { chartNote.setText("Enter valid chart dates with start on or before end."); }
         });
         resetZoom.setOnAction(event -> {
             zoomFrom=null; zoomTo=null; chartFrom.setValue(null); chartTo.setValue(null);
-            if (currentResult != null) renderChart(currentResult.readings(), selectedCities);
+            if (currentResult != null) plot(currentSeries, selectedCities);
         });
         apply.setOnAction(e -> applyFilters());
         compare.setOnAction(e -> applyFilters());
@@ -489,6 +534,11 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
     }
 
     private void resetFilters(boolean selectFirstCity) {
+        initializeFilters(selectFirstCity);
+        applyFilters();
+    }
+
+    private void initializeFilters(boolean selectFirstCity) {
         if (query == null) {
             return;
         }
@@ -516,7 +566,6 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
         from.getEditor().setText(from.getConverter().toString(from.getValue()));
         to.getEditor().setText(to.getConverter().toString(to.getValue()));
         updating = false;
-        applyFilters();
     }
 
     private void applyFilters() {
@@ -529,23 +578,78 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
             Filter filter = new Filter(selectedRegion(), selectedCountry(), city.getValue(), from.getValue(), to.getValue());
             List<Location> comparisons = java.util.stream.Stream.of(comparisonA.getValue(), comparisonB.getValue())
                     .filter(Objects::nonNull).distinct().toList();
-            Result result = query.apply(filter, comparisons);
-            zoomFrom=null; zoomTo=null; chartFrom.setValue(null); chartTo.setValue(null);
-            selectedCities = java.util.stream.Stream.concat(java.util.stream.Stream.ofNullable(filter.location()),
+            DashboardQuery data = query;
+            var locations = java.util.stream.Stream.concat(java.util.stream.Stream.ofNullable(filter.location()),
                     comparisons.stream()).distinct().toList();
-            currentResult = result;
-            feedback.setVisible(false);
-            render(result, filter.location());
+            var level = resolution.getValue();
+            if (pendingAnalysis != null) pendingAnalysis.cancel();
+            var done = new CompletableFuture<Void>();
+            rendered = done;
+            Runnable resetZoomRange = () -> {
+                zoomFrom=null; zoomTo=null; chartFrom.setValue(null); chartTo.setValue(null);
+                selectedCities=locations;
+                feedback.setVisible(false);
+            };
+            if (data.size() <= 5000) {
+                var result = data.apply(filter, comparisons);
+                resetZoomRange.run();
+                currentResult = result;
+                render(result, filter.location(), analyze(result.readings(), locations, level));
+                done.complete(null);
+                return;
+            }
+            setBusy(true);
+            Task<Analysis> task = new Task<>() {
+                @Override protected Analysis call() {
+                    var result = data.apply(filter, comparisons);
+                    if (isCancelled()) return null;
+                    return new Analysis(result, analyze(result.readings(), locations, level));
+                }
+            };
+            pendingAnalysis = task;
+            task.setOnCancelled(e -> done.cancel(false));
+            task.setOnSucceeded(e -> {
+                if (closed || pendingAnalysis != task || query != data) { done.cancel(false); return; }
+                pendingAnalysis = null;
+                resetZoomRange.run();
+                currentResult = task.getValue().result();
+                render(currentResult, filter.location(), task.getValue().series());
+                setBusy(false);
+                done.complete(null);
+            });
+            task.setOnFailed(e -> {
+                if (!closed && pendingAnalysis == task) {
+                    pendingAnalysis = null;
+                    setBusy(false);
+                    error("Analysis failed: " + task.getException().getMessage());
+                }
+                done.completeExceptionally(task.getException());
+            });
+            imports.submit(task);
         } catch (IllegalArgumentException | java.time.DateTimeException e) {
             error(e instanceof java.time.DateTimeException
                     ? "Enter a valid date, such as Jan 1, 2025." : e.getMessage());
         }
     }
 
-    private void render(Result result, Location location) {
-        table.getItems().setAll(result.readings());
+    private record Analysis(Result result, List<TemperatureAnalysis.Series> series) { }
+
+    private void displayPage(int target) {
+        page = Math.max(0, Math.min(target, Math.max(0, (ordered.size() - 1) / PAGE_SIZE)));
+        int start = page * PAGE_SIZE;
+        int end = Math.min(start + PAGE_SIZE, ordered.size());
+        table.getItems().setAll(ordered.subList(start, end));
+        boolean paged = ordered.size() > PAGE_SIZE;
+        previousRows.setVisible(paged);
+        previousRows.setDisable(start == 0);
+        nextRows.setVisible(paged);
+        nextRows.setDisable(end == ordered.size());
+        tableCount.setText(paged ? String.format(Locale.US, "%,d–%,d of %,d", start+1, end, ordered.size())
+                : String.format(Locale.US, "%,d matching readings", ordered.size()));
+    }
+
+    private void render(Result result, Location location, List<TemperatureAnalysis.Series> series) {
         table.sort();
-        tableCount.setText(String.format(Locale.US, "%,d matching readings", result.readings().size()));
         selectionLabel.setText(selectedCities.size() > 1 ? selectedCities.size() + " cities compared · Shared date range · Fahrenheit"
                 : location == null ? "All matching locations · Fahrenheit" : location + " · Fahrenheit");
         var summary = result.summary();
@@ -558,14 +662,46 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
         maximumDetail.setText(extremeDetail(result.readings(), false));
         countDetail.setText(summary.map(s -> s.cities() + (s.cities() == 1 ? " city" : " cities") + " in this selection")
                 .orElse("No matching locations"));
-        renderChart(result.readings(), selectedCities);
+        plot(series, selectedCities);
     }
 
     private void renderChart(List<Reading> readings, List<Location> locations) {
+        Resolution level = resolution.getValue();
+        if (readings.size() <= 5000 || locations.isEmpty()) {
+            plot(analyze(readings, locations, level), locations);
+            return;
+        }
+        setBusy(true);
+        Task<List<TemperatureAnalysis.Series>> task = new Task<>() {
+            @Override protected List<TemperatureAnalysis.Series> call() {
+                return analyze(readings, locations, level);
+            }
+        };
+        pendingAnalysis = task;
+        task.setOnSucceeded(event -> {
+            if (closed || pendingAnalysis != task) return;
+            pendingAnalysis = null;
+            plot(task.getValue(), locations);
+            setBusy(false);
+        });
+        task.setOnFailed(event -> {
+            if (closed || pendingAnalysis != task) return;
+            pendingAnalysis = null;
+            setBusy(false);
+            error("Could not refresh the chart.");
+        });
+        imports.submit(task);
+    }
+
+    private static List<TemperatureAnalysis.Series> analyze(List<Reading> readings, List<Location> locations, Resolution level) {
+        return locations.isEmpty() ? List.of() : TemperatureAnalysis.analyze(readings, level).stream()
+                .sorted(java.util.Comparator.comparingInt(series -> locations.indexOf(series.location()))).toList();
+    }
+
+    private void plot(List<TemperatureAnalysis.Series> seriesData, List<Location> locations) {
         chart.getData().clear();
         Resolution level = resolution.getValue();
-        currentSeries = locations.isEmpty() ? List.of() : TemperatureAnalysis.analyze(readings, level).stream()
-                .sorted(java.util.Comparator.comparingInt(series -> locations.indexOf(series.location()))).toList();
+        currentSeries = seriesData;
         List<TemperatureAnalysis.Series> visibleSeries = currentSeries.stream().map(series ->
                 new TemperatureAnalysis.Series(series.location(), series.resolution(), series.points().stream()
                         .filter(point -> (zoomFrom == null || !point.end().isBefore(zoomFrom)) && (zoomTo == null || !point.start().isAfter(zoomTo))).toList()))
@@ -623,6 +759,7 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
 
     private void refreshExportState() {
         zoomChart.setDisable(busy || query == null); resetZoom.setDisable(busy || query == null);
+        quality.setDisable(busy || query == null);
         saveWorkspace.setDisable(busy || query == null); workspaces.setDisable(busy);
         exportReadings.setDisable(currentResult == null || currentResult.readings().isEmpty());
         exportChart.setDisable(currentSeries.isEmpty());
@@ -654,7 +791,7 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
     }
 
     public CompletableFuture<Void> exportReadings(Path path) {
-        List<Reading> snapshot = List.copyOf(table.getItems());
+        List<Reading> snapshot = ordered;
         if (snapshot.isEmpty()) {
             return CompletableFuture.failedFuture(new IllegalStateException("No readings to export."));
         }
@@ -761,7 +898,7 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
             status.setText(String.format(Locale.US, "Loaded %,d daily means · %,d unavailable days · %d cities · Fahrenheit%s",
                     lastWeather.readings().size(), lastWeather.missingDays(), lastWeather.cities().size(),
                     offline > 0 ? " · Offline cached data" : ""));
-            resetFilters(true);
+            initializeFilters(true);
             List<Location> labels = lastWeather.cities().stream().map(c -> new Location(c.location().country(),
                     c.location().state(), c.location().city())).toList();
             city.setValue(labels.get(0));
@@ -770,7 +907,10 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
             from.setValue(start);
             to.setValue(end);
             applyFilters();
-            completion.complete(null);
+            rendered.whenComplete((unused, failure) -> {
+                if (failure == null) completion.complete(null);
+                else completion.completeExceptionally(failure);
+            });
         });
         task.setOnFailed(e -> {
             setBusy(false);
@@ -830,7 +970,7 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
             source.setText(document.source().label()); sourceHint.setText("Saved snapshot · " + document.source().kind() + " · Original source was not refreshed");
             sourceBadge.setText("SAVED " + document.source().kind()); details.setText("Source details"); details.setDisable(false);
             attribution.setVisible(document.source().kind().equals("WEATHER"));
-            resetFilters(false); updating=true;
+            initializeFilters(false); updating=true;
             region.setValue(saved.region().isEmpty() ? ALL_REGIONS : saved.region());
             country.getItems().setAll(query.countries(selectedRegion())); country.getItems().add(0,ALL_COUNTRIES);
             country.setValue(saved.country().isEmpty() ? ALL_COUNTRIES : saved.country()); updateLocations();
@@ -840,11 +980,14 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
             resolution.setValue(saved.resolution()); from.setValue(WorkspaceStore.date(saved.from())); to.setValue(WorkspaceStore.date(saved.to()));
             from.getEditor().setText(from.getConverter().toString(from.getValue())); to.getEditor().setText(to.getConverter().toString(to.getValue()));
             updating=false; applyFilters();
-            zoomFrom=WorkspaceStore.date(saved.chartFrom()); zoomTo=WorkspaceStore.date(saved.chartTo());
-            chartFrom.setValue(zoomFrom); chartTo.setValue(zoomTo); renderChart(currentResult.readings(),selectedCities);
-            filterContent.setDisable(false); comparisonControls.setDisable(city.getValue()==null);
-            status.setText("Opened saved workspace " + path.getFileName() + " · Snapshot data, no network request");
-            completion.complete(null);
+            rendered.whenComplete((unused, failure) -> {
+                if (failure != null) { completion.completeExceptionally(failure); return; }
+                zoomFrom=WorkspaceStore.date(saved.chartFrom()); zoomTo=WorkspaceStore.date(saved.chartTo());
+                chartFrom.setValue(zoomFrom); chartTo.setValue(zoomTo); plot(currentSeries,selectedCities);
+                filterContent.setDisable(false); comparisonControls.setDisable(city.getValue()==null);
+                status.setText("Opened saved workspace " + path.getFileName() + " · Snapshot data, no network request");
+                completion.complete(null);
+            });
         });
         task.setOnFailed(event -> {
             setBusy(false); if (!closed) { error("Workspace could not be opened: " + task.getException().getMessage()); status.setText("Workspace load failed · Previous dataset retained"); }
@@ -898,7 +1041,10 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
                     lastImport.data().size(), lastImport.rejectedRows(), synthetic ? " · Synthetic demonstration data" : ""));
             details.setDisable(false);
             resetFilters(true);
-            completion.complete(null);
+            rendered.whenComplete((unused, failure) -> {
+                if (failure == null) completion.complete(null);
+                else completion.completeExceptionally(failure);
+            });
         });
         task.setOnFailed(e -> {
             setBusy(false);
@@ -1042,6 +1188,7 @@ public final class DashboardView extends BorderPane implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        if (pendingAnalysis != null) pendingAnalysis.cancel();
         imports.shutdownNow();
     }
 
